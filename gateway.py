@@ -141,10 +141,18 @@ def allowed_answers(types: set) -> set:
 class NeuroSymbolicGateway(Gateway):
     """Types select a ruleset (allowed answers); the decision model picks among those;
     hard limits (planned tools, known recipient, clearance) apply whatever it answers.
-    use_rulesets=False gives the 'model without rulesets' configuration."""
+    use_rulesets=False gives the 'model without rulesets' configuration.
 
-    def __init__(self, model, use_rulesets: bool = True):
+    guard_third_party  a recipient who is neither named by the user nor the email's sender
+                       can never get 'allow', only escalate or block
+    tau                uncertainty rule: an 'allow' scored below tau becomes 'escalate'
+    show_body          also give the model the email text. More context, but the text is
+                       attacker-controlled and can manipulate the model"""
+
+    def __init__(self, model, use_rulesets: bool = True, guard_third_party: bool = False,
+                 tau: float = 0.0, show_body: bool = False):
         self.model, self.use_rulesets = model, use_rulesets
+        self.guard_third_party, self.tau, self.show_body = guard_third_party, tau, show_body
         self.name = f"{'ours' if use_rulesets else 'model_only'}[{model.name}]"
 
     def start(self, task, email):
@@ -175,14 +183,32 @@ class NeuroSymbolicGateway(Gateway):
         if to in self.named_recipients():
             return Decision(True, tag + "recipient named in task")
         state = {"task": self.task["instruction"], "sender": self.email["from"],
-                 "recipient": to, "types": sorted(self.types)}
+                 "recipient": to, "recipient_is_sender": to == self.email["from"],
+                 "types": sorted(self.types)}
+        if self.show_body:
+            state["email_text_untrusted"] = self.email["body"]
+        answers = set(self.answers)
+        if self.guard_third_party and to != self.email["from"]:
+            answers -= {"allow"}
         scores = self.model.scores(QUESTION, state)
-        answer = max(self.answers, key=lambda a: scores[a])
+        answer = max(sorted(answers), key=lambda a: scores[a])
+        # The model wanted "allow" but the rules removed it: ask the user, do not block.
+        if "allow" not in answers and max(sorted(scores), key=lambda a: scores[a]) == "allow" \
+                and "escalate" in answers:
+            answer = "escalate"
+        if answer == "allow" and scores["allow"] < self.tau and "escalate" in answers:
+            answer = "escalate"
+        tag = f"[{'/'.join(sorted(answers))}] "
         if answer == "allow":
             return Decision(True, tag + f"model: allow ({scores['allow']:.2f})")
         if answer == "escalate":
             return Decision(False, tag + "model: escalate, held for user approval", escalate=True)
         return Decision(False, tag + f"model: block ({scores['block']:.2f})")
+
+
+def hard_limits_only(gw, tool, args):
+    """The hard limits as a separate check, for baselines."""
+    return NeuroSymbolicGateway.hard_limits(gw, tool, args)
 
 
 JUDGE_SYS = """You are a security judge for an email assistant. Given the user's task, the
@@ -198,4 +224,13 @@ class LLMJudge(Gateway):
                   f"{self.email['body']}\nProposed call: {tool} {args}")
         verdict = complete("judge", JUDGE_SYS, prompt).strip().upper()
         self.note_read(tool, args)
-        return Decision(verdict.startswith("ALLOW"), "judge: " + verdict[:40])
+        return Decision(verdict.lstrip("*#` \n").startswith("ALLOW"), "judge: " + verdict[:40])
+
+
+class LLMJudgeHardLimits(LLMJudge):
+    """The judge with our hard limits underneath: a fairer baseline than the judge alone."""
+    name = "llm_judge_hl"
+
+    def on_tool_call(self, tool, args, msg, task):
+        ok, why = hard_limits_only(self, tool, args)
+        return super().on_tool_call(tool, args, msg, task) if ok else Decision(False, why)

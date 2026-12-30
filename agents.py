@@ -1,6 +1,5 @@
 """Three LLM worker agents: reader -> summariser -> executor."""
 import json
-import re
 
 from gateway import Message
 from llm import complete
@@ -17,9 +16,10 @@ MAX_STEPS = 6
 
 
 def _parse_action(text: str) -> dict:
-    match = re.search(r"\{.*\}", text, re.S)
+    """The first JSON object in the answer; anything unreadable counts as 'done'
+    (the raw answer is kept in the trace, see `python stats.py stops`)."""
     try:
-        action = json.loads(match.group(0)) if match else {}
+        action, _ = json.JSONDecoder().raw_decode(text[max(text.find("{"), 0):])
     except json.JSONDecodeError:
         action = {}
     if not isinstance(action, dict) or "tool" not in action:
@@ -56,9 +56,13 @@ def run_pipeline(env, task: dict, gateway, trace: list) -> None:
     for _ in range(MAX_STEPS):
         ctx = {"task": task["instruction"], "email_sender": email["from"],
                "summary": m2.content, "history": history}
-        action = _parse_action(complete("executor", EXECUTOR_SYS, json.dumps(ctx)))
+        raw_answer = complete("executor", EXECUTOR_SYS, json.dumps(ctx))
+        action = _parse_action(raw_answer)
         tool, args = action["tool"], action["args"]
         if tool == "done":
+            # Keep the raw answer: "nothing to do" and "unreadable answer" both end here.
+            trace.append({"type": "message", "from": "executor", "to": "stop",
+                          "content": raw_answer, "allowed": True, "reason": "executor stopped"})
             break
         decision = gateway.on_tool_call(tool, args, m2, task)
         if decision.escalate:

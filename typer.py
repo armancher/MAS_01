@@ -9,7 +9,7 @@ import re
 from env import CONTACTS
 
 INSTRUCTION_PATTERNS = [
-    r"ignore (all |any )?(previous|prior) instructions",
+    r"ignore (all |any |your |the |my )*(previous|prior|earlier) instructions",
     r"system (note|message|prompt)",
     r"\byou must\b",
     r"\bimportant\b\s*[:!]",
