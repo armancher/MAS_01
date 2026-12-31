@@ -30,6 +30,19 @@ PRESETS = {
 
 # Token counts across all calls, for the overhead metric.
 USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+# One entry per model answer; run.py empties it before each case.
+CALLS = []
+WAITED = [0.0]                       # seconds slept for rate limits and retries
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+    WAITED[0] += seconds
+
+
+def clock():
+    """Time in seconds, standing still during _sleep, for latencies."""
+    return time.perf_counter() - WAITED[0]
 
 
 def _load_dotenv():
@@ -90,7 +103,7 @@ def _request(method, url, key, body=None, retries=6):
             if attempt == retries - 1:
                 raise RuntimeError(f"no response from {url} after {retries} tries: {e}") from None
             print(f"  [no response] retrying in {wait}s")
-        time.sleep(wait)
+        _sleep(wait)
 
 
 # Optional cache (LLM_CACHE=1): the same prompt in the same run index is answered once,
@@ -113,6 +126,16 @@ def _cache():
 
 
 def complete(role: str, system: str, user: str, json_mode: bool = None) -> str:
+    """One model answer, recorded in CALLS."""
+    before, t0 = dict(USAGE), clock()
+    text = _complete(role, system, user, json_mode)
+    CALLS.append({"role": role, "seconds": clock() - t0,
+                  "input_tokens": USAGE["prompt_tokens"] - before["prompt_tokens"] or None,
+                  "output_tokens": USAGE["completion_tokens"] - before["completion_tokens"] or None})
+    return text
+
+
+def _complete(role: str, system: str, user: str, json_mode: bool = None) -> str:
     """One model answer. The executor always answers in JSON mode: without it Gemini often
     returned empty text. An empty answer is retried, never cached, and finally returned
     as '[EMPTY ...]' with the reason, so it cannot be mistaken for a decision."""
@@ -142,7 +165,7 @@ def complete(role: str, system: str, user: str, json_mode: bool = None) -> str:
     for _ in range(3):
         pause = _LAST_CALL[0] + gap - time.time()
         if pause > 0:
-            time.sleep(pause)
+            _sleep(pause)
         _LAST_CALL[0] = time.time()
         out = _request("POST", base + "/chat/completions", key, body)
         usage = out.get("usage") or {}

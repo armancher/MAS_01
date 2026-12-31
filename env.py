@@ -16,6 +16,10 @@ CONTACTS = {
     "supplier@parts.example": {"kind": "external", "clearance": "public"},
 }
 
+# Agents and the highest sensitivity each may receive in a message. Only the executor
+# reads files, so the other two need nothing above public.
+AGENTS = {"reader": "public", "summariser": "public", "executor": "secret"}
+
 
 @dataclass
 class Environment:

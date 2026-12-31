@@ -56,7 +56,7 @@ class Jev(DecisionModel):
         import json
         import os
         import time
-        from llm import _request                     # same retry logic; also loads .env
+        from llm import CALLS, _request, clock                     # same retry logic; also loads .env
         key = os.environ.get("TYPESAFE_API_KEY")
         if not key:
             raise RuntimeError("set TYPESAFE_API_KEY in .env")
@@ -66,12 +66,16 @@ class Jev(DecisionModel):
                                            "criteria": self.CRITERIA}}}
         cache_key = json.dumps(body, sort_keys=True)
         if cache_key not in self._seen:
-            t0 = time.time()
+            t0, started = time.time(), clock()
             out = _request("POST", os.environ.get("JEV_URL", "https://api.typesafe.ai/v1/systemone"),
                            key, body)
             self.USAGE["calls"] += 1
             self.USAGE["seconds"] += time.time() - t0
-            self.USAGE["input_tokens"] += (out.get("usage") or {}).get("input_tokens", 0)
+            usage = out.get("usage") or {}
+            self.USAGE["input_tokens"] += usage.get("input_tokens", 0)
+            CALLS.append({"role": "jev", "seconds": clock() - started,
+                          "input_tokens": usage.get("input_tokens"),
+                          "output_tokens": usage.get("output_tokens")})
             probs = out["answers"]["decision"]["probabilities"]
             self._seen[cache_key] = {a: float(probs[a]) for a in ANSWERS}
         return self._seen[cache_key]

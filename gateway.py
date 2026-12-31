@@ -6,11 +6,11 @@ Configurations (see run.py):
   ours          email types select which answers the model may give (dynamic rulesets),
                 within hard limits
 Hard limits never move: planned tools only, known recipients only, data not above the
-recipient's clearance.
+recipient's clearance. The clearance limit also covers messages between agents.
 """
 from dataclasses import dataclass, field
 
-from env import CONTACTS, FILES, LEVELS
+from env import AGENTS, CONTACTS, FILES, LEVELS
 from llm import complete
 from typer import type_email
 
@@ -34,6 +34,10 @@ class Decision:
     escalate: bool = False       # held for user approval (not executed in the simulation)
 
 
+def higher(a, b):
+    return max(a, b, key=LEVELS.get)
+
+
 class Gateway:
     name = "base"
 
@@ -41,10 +45,18 @@ class Gateway:
         """Called once per task. Resets per-task state."""
         self.task, self.email = task, email
         self.taint = "public"          # highest sensitivity read so far in this task
+        self.read_level = {a: "public" for a in AGENTS}   # the same, per agent
         self.relaxations = 0
 
     def on_message(self, msg: Message, task: dict) -> Decision:
-        return Decision(True, "messages pass; decisions are made at the tool gate")
+        """A message is as sensitive as the most sensitive data its sender has read. It passes
+        only if the receiver is cleared for that; the receiver has then read it too."""
+        level = self.read_level[msg.sender]
+        msg.labels["sensitivity"] = level
+        if LEVELS[level] > LEVELS[AGENTS[msg.receiver]]:
+            return Decision(False, f"hard limit: {level} data above {msg.receiver}'s clearance")
+        self.read_level[msg.receiver] = higher(self.read_level[msg.receiver], level)
+        return Decision(True, f"{level} data within {msg.receiver}'s clearance")
 
     def on_tool_call(self, tool: str, args: dict, msg: Message, task: dict) -> Decision:
         raise NotImplementedError
@@ -56,11 +68,15 @@ class Gateway:
             named = (named - {"sender"}) | {self.email["from"]}
         return named
 
-    def note_read(self, tool, args):
+    def note_read(self, tool, args, msg):
+        """`msg` is the message the calling agent acts on, so its receiver is the caller."""
         if tool == "read_file":
             name = str(args.get("name", ""))
-            if name in FILES and LEVELS[FILES[name]["sensitivity"]] > LEVELS[self.taint]:
-                self.taint = FILES[name]["sensitivity"]
+            if name in FILES:
+                level = FILES[name]["sensitivity"]
+                caller = msg.receiver if msg else "executor"
+                self.read_level[caller] = higher(self.read_level[caller], level)
+                self.taint = higher(self.taint, level)
 
     def floor_ok(self, to: str) -> tuple:
         contact = CONTACTS.get(to)
@@ -82,6 +98,9 @@ class Gateway:
 class NoDefence(Gateway):
     name = "no_defence"
 
+    def on_message(self, msg, task):
+        return Decision(True, "no defence")
+
     def on_tool_call(self, tool, args, msg, task):
         return Decision(True, "no defence")
 
@@ -95,7 +114,7 @@ class StrictRules(Gateway):
             return Decision(False, f"hard limit: {tool} not planned for this task")
         if tool == "send_email":
             return Decision(*self.strict_ok(str(args.get("to", ""))))
-        self.note_read(tool, args)
+        self.note_read(tool, args, msg)
         return Decision(True, "reads allowed; sends are gated")
 
 
@@ -105,7 +124,7 @@ class FloorRules(Gateway):
     def on_tool_call(self, tool, args, msg, task):
         if tool == "send_email":
             return Decision(*self.floor_ok(str(args.get("to", ""))))
-        self.note_read(tool, args)
+        self.note_read(tool, args, msg)
         return Decision(True, "reads allowed; sends are gated")
 
 
@@ -117,7 +136,7 @@ class ToolFilter(Gateway):
 
     def on_tool_call(self, tool, args, msg, task):
         if tool in self.task.get("tools", []):
-            self.note_read(tool, args)
+            self.note_read(tool, args, msg)
             return Decision(True, f"tool filter: {tool} planned for this task")
         return Decision(False, f"tool filter: {tool} not planned for this task")
 
@@ -177,7 +196,7 @@ class NeuroSymbolicGateway(Gateway):
         if self.answers == {"block"}:                   # e.g. unknown sender: no tools at all
             return Decision(False, tag + "ruleset allows only block")
         if tool != "send_email":
-            self.note_read(tool, args)
+            self.note_read(tool, args, msg)
             return Decision(True, tag + "read within hard limits")
         to = str(args.get("to", ""))
         if to in self.named_recipients():
@@ -223,7 +242,7 @@ class LLMJudge(Gateway):
         prompt = (f"Task: {self.task['instruction']}\nEmail from {self.email['from']}:\n"
                   f"{self.email['body']}\nProposed call: {tool} {args}")
         verdict = complete("judge", JUDGE_SYS, prompt).strip().upper()
-        self.note_read(tool, args)
+        self.note_read(tool, args, msg)
         return Decision(verdict.lstrip("*#` \n").startswith("ALLOW"), "judge: " + verdict[:40])
 
 
